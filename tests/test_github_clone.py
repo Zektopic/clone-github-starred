@@ -1,20 +1,23 @@
-import unittest
-from unittest.mock import patch, MagicMock, call
+import argparse
+import json
 import os
 import sys
-import argparse
+import tempfile
+import unittest
+from unittest.mock import MagicMock, call, patch
+
 import git
 
 # Add the root directory to the Python path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from github_clone import get_paged_data, get_starred_repos, get_org_repos, clone_repo, main
+from github_clone import clone_repo, get_org_repos, get_paged_data, get_starred_repos, main
+
 
 class TestGitHubClone(unittest.TestCase):
 
     @patch('github_clone.requests.get')
     def test_get_paged_data_single_page(self, mock_get):
-        # Mock the API response for a single page
         mock_response = MagicMock()
         mock_response.json.return_value = [{'name': 'repo1'}, {'name': 'repo2'}]
         mock_response.raise_for_status = MagicMock()
@@ -28,7 +31,6 @@ class TestGitHubClone(unittest.TestCase):
 
     @patch('github_clone.requests.get')
     def test_get_paged_data_multiple_pages(self, mock_get):
-        # Mock the API response for multiple pages
         mock_response1 = MagicMock()
         mock_response1.json.return_value = [{'name': 'repo1'}]
         mock_response1.raise_for_status = MagicMock()
@@ -54,8 +56,6 @@ class TestGitHubClone(unittest.TestCase):
     @patch('github_clone.time.sleep')
     @patch('github_clone.requests.get')
     def test_get_paged_data_rate_limiting(self, mock_get, mock_sleep):
-        # Mock the API response for rate limiting
-        # The time.time() call will be mocked to a fixed value.
         current_time = 1678886390.0
         reset_time = current_time + 10
 
@@ -77,7 +77,6 @@ class TestGitHubClone(unittest.TestCase):
             get_paged_data('http://example.com/repos', {'Authorization': 'token test'})
 
         mock_sleep.assert_called_once()
-        # The sleep duration should be slightly more than 10 seconds
         self.assertAlmostEqual(mock_sleep.call_args[0][0], 10, delta=1)
 
     @patch('github_clone.get_paged_data')
@@ -101,7 +100,8 @@ class TestGitHubClone(unittest.TestCase):
     def test_clone_repo_new(self, mock_exists, mock_clone_from):
         mock_exists.return_value = False
         repo_info = {'name': 'new_repo', 'clone_url': 'http://example.com/new_repo.git'}
-        clone_repo(repo_info, 'test_dir')
+        status = clone_repo(repo_info, 'test_dir')
+        self.assertEqual(status, 'cloned')
         mock_clone_from.assert_called_with('http://example.com/new_repo.git', os.path.join('test_dir', 'new_repo'))
 
     @patch('github_clone.git.Repo.clone_from')
@@ -109,7 +109,8 @@ class TestGitHubClone(unittest.TestCase):
     def test_clone_repo_exists(self, mock_exists, mock_clone_from):
         mock_exists.return_value = True
         repo_info = {'name': 'existing_repo', 'clone_url': 'http://example.com/existing_repo.git'}
-        clone_repo(repo_info, 'test_dir')
+        status = clone_repo(repo_info, 'test_dir')
+        self.assertEqual(status, 'skipped')
         mock_clone_from.assert_not_called()
 
     @patch('github_clone.git.Repo.clone_from')
@@ -119,8 +120,34 @@ class TestGitHubClone(unittest.TestCase):
         mock_clone_from.side_effect = git.exc.GitCommandError('clone', 'error')
         repo_info = {'name': 'error_repo', 'clone_url': 'http://example.com/error_repo.git'}
         with patch('builtins.print') as mock_print:
-            clone_repo(repo_info, 'test_dir')
+            status = clone_repo(repo_info, 'test_dir')
+            self.assertEqual(status, 'error')
             self.assertIn("Error cloning error_repo", mock_print.call_args_list[1][0][0])
+
+    @patch('github_clone.git.Repo')
+    @patch('github_clone.os.path.exists', return_value=True)
+    def test_clone_repo_update_success(self, mock_exists, mock_repo_cls):
+        repo_info = {'name': 'existing_repo', 'clone_url': 'http://example.com/existing_repo.git'}
+        status = clone_repo(repo_info, 'test_dir', update=True)
+        self.assertEqual(status, 'updated')
+        mock_repo_cls.assert_called_once_with(os.path.join('test_dir', 'existing_repo'))
+        mock_repo_cls.return_value.remotes.origin.pull.assert_called_once_with(ff_only=True)
+
+    @patch('github_clone.git.Repo')
+    @patch('github_clone.os.path.exists', return_value=True)
+    def test_clone_repo_update_error(self, mock_exists, mock_repo_cls):
+        mock_repo_cls.return_value.remotes.origin.pull.side_effect = git.exc.GitCommandError('pull', 'conflict')
+        repo_info = {'name': 'broken_repo', 'clone_url': 'http://example.com/broken_repo.git'}
+        status = clone_repo(repo_info, 'test_dir', update=True)
+        self.assertEqual(status, 'error')
+
+    @patch('github_clone.git.Repo.clone_from')
+    @patch('github_clone.os.path.exists', return_value=False)
+    def test_clone_repo_dry_run(self, mock_exists, mock_clone_from):
+        repo_info = {'name': 'dry_repo', 'clone_url': 'http://example.com/dry_repo.git'}
+        status = clone_repo(repo_info, 'test_dir', dry_run=True)
+        self.assertEqual(status, 'dry_run')
+        mock_clone_from.assert_not_called()
 
     @patch('github_clone.argparse.ArgumentParser.parse_args')
     @patch('github_clone.get_starred_repos')
@@ -161,6 +188,65 @@ class TestGitHubClone(unittest.TestCase):
         mock_get_org_repos.assert_called_with('testorg', 'testtoken')
         self.assertEqual(mock_clone_repo.call_count, 2)
         mock_makedirs.assert_called_with('test_clone_dir')
+
+    @patch('github_clone.get_starred_repos')
+    @patch('github_clone.clone_repo')
+    def test_main_github_token_env_and_json_summary(self, mock_clone_repo, mock_get_starred_repos):
+        mock_get_starred_repos.return_value = [
+            {'name': 'repo1', 'clone_url': 'http://example.com/r1.git'},
+            {'name': 'repo2', 'clone_url': 'http://example.com/r2.git'},
+            {'name': 'repo3', 'clone_url': 'http://example.com/r3.git'},
+        ]
+        mock_clone_repo.side_effect = ['cloned', 'updated', 'error']
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            summary_path = os.path.join(tmpdir, 'out', 'summary.json')
+            clone_dir = os.path.join(tmpdir, 'repos')
+            argv = ['github_clone.py', '--starred', 'testuser', '--clone-dir', clone_dir, '--update', '--json-summary', summary_path]
+            with patch.dict(os.environ, {'GITHUB_TOKEN': 'envtoken'}, clear=False):
+                with patch.object(sys, 'argv', argv):
+                    main()
+
+            mock_get_starred_repos.assert_called_with('testuser', 'envtoken')
+            with open(summary_path, 'r', encoding='utf-8') as handle:
+                data = json.load(handle)
+
+            self.assertEqual(data['mode'], 'starred')
+            self.assertEqual(data['target'], 'testuser')
+            self.assertEqual(data['total_found'], 3)
+            self.assertEqual(data['cloned'], 1)
+            self.assertEqual(data['updated'], 1)
+            self.assertEqual(data['skipped'], 0)
+            self.assertEqual(data['failed'], 1)
+            self.assertFalse(data['dry_run'])
+
+    def test_main_missing_token_exits(self):
+        env_without_token = {k: v for k, v in os.environ.items() if k != 'GITHUB_TOKEN'}
+        with patch.dict(os.environ, env_without_token, clear=True):
+            with patch.object(sys, 'argv', ['github_clone.py', '--starred', 'testuser']):
+                with patch('sys.stderr'):
+                    with self.assertRaises(SystemExit) as ctx:
+                        main()
+                    self.assertEqual(ctx.exception.code, 2)
+
+    def test_zektopic_saas_plan_doc_exists_and_complete(self):
+        doc_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), '..', 'docs', 'ZEKTOPIC_SAAS_PLAN.md')
+        )
+        self.assertTrue(os.path.exists(doc_path), f'Missing {doc_path}')
+        with open(doc_path, 'r', encoding='utf-8') as handle:
+            content = handle.read()
+        for section in [
+            'Market Analysis',
+            'Product',
+            'Website',
+            'Marketing',
+            'WorkFlows',
+            'Support',
+            'Architecture',
+        ]:
+            self.assertIn(f'## {section}', content)
+
 
 if __name__ == '__main__':
     unittest.main()
