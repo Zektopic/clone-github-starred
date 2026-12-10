@@ -8,10 +8,12 @@ from unittest.mock import MagicMock, call, patch
 
 import git
 
+import requests
+
 # Add the root directory to the Python path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from github_clone import clone_repo, get_org_repos, get_paged_data, get_starred_repos, main
+from github_clone import DEFAULT_TIMEOUT, clone_repo, get_org_repos, get_paged_data, get_starred_repos, main
 
 
 class TestGitHubClone(unittest.TestCase):
@@ -27,7 +29,11 @@ class TestGitHubClone(unittest.TestCase):
 
         repos = get_paged_data('http://example.com/repos', {'Authorization': 'token test'})
         self.assertEqual(len(repos), 2)
-        mock_get.assert_called_once_with('http://example.com/repos', headers={'Authorization': 'token test'})
+        mock_get.assert_called_once_with(
+            'http://example.com/repos',
+            headers={'Authorization': 'token test'},
+            timeout=DEFAULT_TIMEOUT,
+        )
 
     @patch('github_clone.requests.get')
     def test_get_paged_data_multiple_pages(self, mock_get):
@@ -49,8 +55,8 @@ class TestGitHubClone(unittest.TestCase):
         self.assertEqual(len(repos), 2)
         self.assertEqual(mock_get.call_count, 2)
         mock_get.assert_has_calls([
-            call('http://example.com/repos', headers={'Authorization': 'token test'}),
-            call('http://example.com/repos?page=2', headers={'Authorization': 'token test'})
+            call('http://example.com/repos', headers={'Authorization': 'token test'}, timeout=DEFAULT_TIMEOUT),
+            call('http://example.com/repos?page=2', headers={'Authorization': 'token test'}, timeout=DEFAULT_TIMEOUT),
         ])
 
     @patch('github_clone.time.sleep')
@@ -246,6 +252,115 @@ class TestGitHubClone(unittest.TestCase):
             'Architecture',
         ]:
             self.assertIn(f'## {section}', content)
+
+    @patch('github_clone.requests.get')
+    def test_get_paged_data_rejects_cross_origin_next_link(self, mock_get):
+        mock_response = MagicMock()
+        mock_response.json.return_value = [{'name': 'repo1'}]
+        mock_response.raise_for_status = MagicMock()
+        mock_response.links = {'next': {'url': 'https://evil.example.com/steal-token'}}
+        mock_response.headers = {'X-RateLimit-Remaining': '5000', 'X-RateLimit-Reset': '1678886400'}
+        mock_get.return_value = mock_response
+
+        with self.assertRaises(ValueError):
+            get_paged_data('https://api.github.com/users/testuser/starred', {'Authorization': 'token secret'})
+
+    @patch('github_clone.requests.get')
+    def test_get_paged_data_rejects_scheme_downgrade_next_link(self, mock_get):
+        mock_response = MagicMock()
+        mock_response.json.return_value = [{'name': 'repo1'}]
+        mock_response.raise_for_status = MagicMock()
+        mock_response.links = {'next': {'url': 'http://api.github.com/users/testuser/starred?page=2'}}
+        mock_response.headers = {'X-RateLimit-Remaining': '5000', 'X-RateLimit-Reset': '1678886400'}
+        mock_get.return_value = mock_response
+
+        with self.assertRaises(ValueError):
+            get_paged_data('https://api.github.com/users/testuser/starred', {'Authorization': 'token secret'})
+
+    @patch('github_clone.requests.get')
+    def test_get_paged_data_rejects_non_list_json(self, mock_get):
+        mock_response = MagicMock()
+        mock_response.json.return_value = {'message': 'unexpected object'}
+        mock_response.raise_for_status = MagicMock()
+        mock_response.links = {}
+        mock_response.headers = {}
+        mock_get.return_value = mock_response
+
+        with self.assertRaises(ValueError):
+            get_paged_data('https://api.github.com/users/testuser/starred', {'Authorization': 'token secret'})
+
+    @patch('github_clone.requests.get')
+    def test_get_paged_data_handles_malformed_rate_limit_headers(self, mock_get):
+        mock_response = MagicMock()
+        mock_response.json.return_value = [{'name': 'repo1'}]
+        mock_response.raise_for_status = MagicMock()
+        mock_response.links = {}
+        mock_response.headers = {'X-RateLimit-Remaining': 'invalid', 'X-RateLimit-Reset': 'nan'}
+        mock_get.return_value = mock_response
+
+        repos = get_paged_data('https://api.github.com/users/testuser/starred', {'Authorization': 'token secret'})
+        self.assertEqual(len(repos), 1)
+
+    def test_get_starred_and_org_reject_path_injection(self):
+        for bad_name in ['', '.', '..', '../admin', 'user/evil', 'user?x=1', '-flag', 'bad user']:
+            with self.assertRaises(ValueError):
+                get_starred_repos(bad_name, 'token')
+            with self.assertRaises(ValueError):
+                get_org_repos(bad_name, 'token')
+
+    @patch('github_clone.git.Repo.clone_from')
+    def test_clone_repo_rejects_path_traversal_and_unsafe_names(self, mock_clone_from):
+        for bad_name in ['', '.', '..', '../outside', 'nested/repo', 'win\\repo', '-upload-pack=evil']:
+            status = clone_repo(
+                {'name': bad_name, 'clone_url': 'https://github.com/org/repo.git'},
+                'test_dir',
+            )
+            self.assertEqual(status, 'error')
+        mock_clone_from.assert_not_called()
+
+    @patch('github_clone.git.Repo.clone_from')
+    def test_clone_repo_rejects_unsafe_clone_urls(self, mock_clone_from):
+        for bad_url in [
+            '',
+            'ext::sh -c id% >&2',
+            'file:///etc/passwd',
+            'fd::1',
+            '-u/tmp/evil',
+            'ssh://git@github.com/org/repo.git',
+        ]:
+            status = clone_repo({'name': 'valid_repo', 'clone_url': bad_url}, 'test_dir')
+            self.assertEqual(status, 'error')
+        mock_clone_from.assert_not_called()
+
+    @patch('github_clone.git.Repo')
+    @patch('github_clone.os.path.exists', return_value=True)
+    def test_clone_repo_update_invalid_git_repo_returns_error(self, mock_exists, mock_repo_cls):
+        mock_repo_cls.side_effect = git.exc.InvalidGitRepositoryError('not a git repo')
+        status = clone_repo(
+            {'name': 'plain_dir', 'clone_url': 'https://github.com/org/plain_dir.git'},
+            'test_dir',
+            update=True,
+        )
+        self.assertEqual(status, 'error')
+
+    @patch('github_clone.get_starred_repos')
+    def test_main_request_error_returns_nonzero_and_sanitizes_token(self, mock_get_starred):
+        secret_token = 'ghp_super_secret_token_123'
+        mock_get_starred.side_effect = requests.exceptions.RequestException(f'Auth failed for {secret_token}')
+        with patch.object(sys, 'argv', ['github_clone.py', '--starred', 'testuser', '--token', secret_token, '--dry-run']):
+            with patch('builtins.print') as mock_print:
+                exit_code = main()
+        self.assertEqual(exit_code, 1)
+        printed = ' '.join(str(call_args) for call_args in mock_print.call_args_list)
+        self.assertNotIn(secret_token, printed)
+        self.assertIn('***', printed)
+
+    def test_main_invalid_timeout_exits(self):
+        with patch.object(sys, 'argv', ['github_clone.py', '--starred', 'testuser', '--token', 't', '--timeout', '0']):
+            with patch('sys.stderr'):
+                with self.assertRaises(SystemExit) as ctx:
+                    main()
+                self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == '__main__':

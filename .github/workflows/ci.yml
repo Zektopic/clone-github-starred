@@ -25,8 +25,9 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install requests gitpython
+        pip install -r requirements.txt
 
-    - name: Run tests
+    - name: Syntax check & run tests
       run: |
-        python -m unittest discover tests
+        python -m py_compile github_clone.py
+        python -m unittest discover -s tests -v
