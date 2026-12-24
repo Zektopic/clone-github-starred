@@ -14,5 +14,5 @@ requests==2.34.2
     # via -r GitPython, requests
 smmap==5.0.3
     # via gitdb
-urllib3==2.8.0
+urllib3==2.8.1
     # via requests
